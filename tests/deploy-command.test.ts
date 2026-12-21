@@ -9,6 +9,9 @@ import {
 } from '../src/deployment/project.js';
 import { createCapturedTerminalOutput } from './helpers/index.js';
 
+const VALID_CONTRACT_ID =
+  'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4';
+
 class DeployChild implements ManagedChildProcess {
   readonly pid?: number;
   readonly stdout = new PassThrough();
@@ -57,6 +60,38 @@ class DeployChild implements ManagedChildProcess {
 }
 
 describe('deploy command', () => {
+  it('runs preflight without spawning subprocesses or network calls', async () => {
+    const spawnProcess = vi.fn(() => new DeployChild());
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const captured = createCapturedTerminalOutput();
+    const command = createDeployCommand({
+      cwd: () => '/workspace',
+      output: captured.output,
+      runPreflight: () => ({
+        passed: true,
+        checks: [{ label: 'Preflight', passed: true }],
+      }),
+      resolvePlan: () => [],
+      spawnProcess,
+    });
+
+    await command.parseAsync([
+      'node',
+      'deploy',
+      '--network',
+      'testnet',
+      '--source',
+      'alice',
+      '--preflight',
+    ]);
+
+    expect(spawnProcess).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(captured.stdoutText()).toContain('Preflight');
+    expect(captured.stdoutText()).not.toContain('alice');
+    fetchSpy.mockRestore();
+  });
+
   it('forwards explicit Testnet and identity input to a safe deployment plan', async () => {
     const child = new DeployChild();
     const captured = createCapturedTerminalOutput();
@@ -70,6 +105,10 @@ describe('deploy command', () => {
     const command = createDeployCommand({
       cwd: () => '/workspace',
       output: captured.output,
+      runPreflight: () => ({
+        passed: true,
+        checks: [{ label: 'Preflight', passed: true }],
+      }),
       resolvePlan(input) {
         received = input;
         return [
@@ -99,7 +138,7 @@ describe('deploy command', () => {
       '--source',
       'deployer',
     ]);
-    child.stdout.write('CABC123\n');
+    child.stdout.write(`${VALID_CONTRACT_ID}\n`);
     child.exit(0);
     await running;
 
@@ -111,13 +150,19 @@ describe('deploy command', () => {
     expect(captured.stdoutText()).toContain(
       'Deploying smart contract to Stellar Testnet.',
     );
-    expect(captured.stdoutText()).toContain('[stellar:deploy] CABC123');
+    expect(captured.stdoutText()).toContain(
+      `[stellar:deploy] ${VALID_CONTRACT_ID}`,
+    );
   });
 
   it('preserves a failed Stellar CLI deployment as a subprocess failure', async () => {
     const child = new DeployChild();
     const command = createDeployCommand({
       cwd: () => '/workspace',
+      runPreflight: () => ({
+        passed: true,
+        checks: [{ label: 'Preflight', passed: true }],
+      }),
       resolvePlan: () => [
         {
           label: 'stellar:deploy',
@@ -157,6 +202,10 @@ describe('deploy command', () => {
       const processKill = vi.spyOn(process, 'kill').mockReturnValue(true);
       const command = createDeployCommand({
         cwd: () => '/workspace',
+        runPreflight: () => ({
+          passed: true,
+          checks: [{ label: 'Preflight', passed: true }],
+        }),
         resolvePlan: () => [
           {
             label: 'stellar:deploy',

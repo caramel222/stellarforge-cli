@@ -5,7 +5,7 @@
 > **Status:** 🚧 Implemented MVP / pre-v1 stabilization  
 > **Current source version:** 0.1.0  
 > **License:** MIT  
-> **Runtime:** TypeScript on Node.js
+> **Runtime:** TypeScript on Node.js 22.13+ LTS or Node.js 24 LTS
 
 ---
 
@@ -16,6 +16,32 @@ StellarForge CLI is the primary command-line entry point into the **StellarForge
 The project addresses repetitive setup around Stellar application development: project structure, supported tooling, configuration, local workflows, testing, and deployment orchestration. Rather than claiming to replace the underlying Stellar tools, StellarForge CLI will provide a consistent layer that coordinates them through documented conventions and reusable project templates.
 
 The initial MVP command surface and release/security foundation are implemented. The project is now in pre-v1 stabilization: compatibility, documentation, security, usability, and release-readiness evidence are being hardened before the CLI is presented as a stable v1.0 tool.
+
+---
+
+## Installation
+
+The supported installation path today is a source checkout. Clone the repository, install dependencies, build the CLI, and run it locally:
+
+```bash
+git clone https://github.com/DigiNodes/stellarforge-cli.git
+cd stellarforge-cli
+npm ci
+npm run build
+node dist/cli.js new my-app
+```
+
+> **npm availability:** The `@diginodes/stellarforge-cli` npm namespace is reserved, but the registry currently contains only the `0.0.0` bootstrap placeholder. Do not use `npx @diginodes/stellarforge-cli` or `npm install -g @diginodes/stellarforge-cli` as a supported installation until the first approved release is published. Publication is tracked in [#88](https://github.com/DigiNodes/stellarforge-cli/issues/88).
+
+Once the first supported npm release exists, these commands will become available again:
+
+```bash
+npx @diginodes/stellarforge-cli new my-app
+npm install -g @diginodes/stellarforge-cli
+stellarforge new my-app
+```
+
+For platform prerequisites, source-checkout setup, and future global-install PATH troubleshooting, see the [Installation Guide](docs/guides/installation.md).
 
 ---
 
@@ -138,16 +164,16 @@ See [SECURITY.md](SECURITY.md), the [threat model](docs/architecture/threat-mode
 
 ## Implemented Commands
 
-| Command | MVP purpose | Status |
-| --- | --- | --- |
-| `stellarforge new` | Create a supported Stellar project | Implemented |
-| `stellarforge doctor` | Validate the development environment | Implemented |
-| `stellarforge dev` | Orchestrate supported local development | Implemented |
-| `stellarforge test` | Run supported project tests | Implemented |
-| `stellarforge deploy` | Deploy through the MVP Testnet workflow | Implemented |
-| `stellarforge validate` | Check local project requirements | Implemented |
-| `stellarforge --help` | Display CLI usage/help | Implemented |
-| `stellarforge --version` | Display CLI version | Implemented |
+| Command                  | MVP purpose                             | Status      |
+| ------------------------ | --------------------------------------- | ----------- |
+| `stellarforge new`       | Create a supported Stellar project      | Implemented |
+| `stellarforge doctor`    | Validate the development environment    | Implemented |
+| `stellarforge dev`       | Orchestrate supported local development | Implemented |
+| `stellarforge test`      | Run supported project tests             | Implemented |
+| `stellarforge deploy`    | Deploy through the MVP Testnet workflow | Implemented |
+| `stellarforge validate`  | Check local project requirements        | Implemented |
+| `stellarforge --help`    | Display CLI usage/help                  | Implemented |
+| `stellarforge --version` | Display CLI version                     | Implemented |
 
 `stellarforge add`, plugin architecture, remote template registries, and Mainnet deployment are **not implemented** and remain post-v1 or separately reviewed candidates.
 
@@ -204,7 +230,7 @@ stellarforge-cli/
 
 The release strategy uses Semantic Versioning and Changesets. Protected release automation, package validation, cross-platform CI, CodeQL, Dependency Review, and deterministic E2E smoke coverage are implemented.
 
-The source is currently versioned at `0.1.0`. The npm namespace bootstrap and Trusted Publisher configuration are complete, but the registry contains only the `0.0.0` bootstrap placeholder. The first supported OIDC publication remains intentionally disabled until a release is approved. Until then, use the source-checkout instructions in the [Installation Guide](docs/guides/installation.md).
+The source is currently versioned at `0.1.0`. The npm namespace bootstrap and Trusted Publisher configuration are complete, but the registry contains only the `0.0.0` bootstrap placeholder. The first supported OIDC publication remains intentionally disabled until a release is approved; track publication readiness in [#88](https://github.com/DigiNodes/stellarforge-cli/issues/88). Until then, use the source-checkout instructions above and in the [Installation Guide](docs/guides/installation.md).
 
 See [ADR-0003](docs/adr/ADR-0003-release-and-versioning-strategy.md) and the [Release Process](docs/contributing/release-process.md).
 

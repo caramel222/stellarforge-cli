@@ -9,6 +9,7 @@ import type {
   DiagnosticResult,
   DiagnosticStatus,
 } from './types.js';
+import { parseNumericVersion } from './version.js';
 
 export interface DockerDiagnosticOptions {
   readonly execute?: RunCommand;
@@ -21,7 +22,13 @@ function unavailableStatus(required: boolean): DiagnosticStatus {
 
 function parseDockerVersion(output: string): string | null {
   const match = /^Docker version (\d+\.\d+\.\d+)/i.exec(output.trim());
-  return match?.[1] ?? null;
+  const version = match?.[1] ?? null;
+
+  if (!version || !parseNumericVersion(version)) {
+    return null;
+  }
+
+  return version;
 }
 
 function timeoutMessage(required: boolean): string {
@@ -54,8 +61,9 @@ export function createDockerDiagnostic(
   return {
     id: 'docker',
     label: 'Docker',
-    run(): DiagnosticResult {
-      const client = execute('docker', ['--version']);
+    run(remainingBudgetMs?: number): DiagnosticResult {
+      const startedAt = Date.now();
+      const client = execute('docker', ['--version'], remainingBudgetMs);
       const clientOutcome = classifyCommandResult(client);
 
       if (clientOutcome === 'timed-out') {
@@ -94,11 +102,15 @@ export function createDockerDiagnostic(
         };
       }
 
-      const daemon = execute('docker', [
-        'info',
-        '--format',
-        '{{.ServerVersion}}',
-      ]);
+      const remainingAfterClient =
+        remainingBudgetMs === undefined
+          ? undefined
+          : Math.max(1, remainingBudgetMs - (Date.now() - startedAt));
+      const daemon = execute(
+        'docker',
+        ['info', '--format', '{{.ServerVersion}}'],
+        remainingAfterClient,
+      );
       const daemonOutcome = classifyCommandResult(daemon);
 
       if (daemonOutcome === 'timed-out') {

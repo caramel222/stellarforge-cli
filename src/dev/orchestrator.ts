@@ -1,13 +1,23 @@
 import { spawn } from 'node:child_process';
 import { SubprocessCliError, ValidationCliError } from '../errors/errors.js';
-import { redactSecretLikeText } from '../output/redaction.js';
+import {
+  REDACTED_PLACEHOLDER,
+  redactSecretLikeText,
+} from '../output/redaction.js';
 import { TerminalOutput } from '../output/terminal.js';
-import { buildSafeChildEnvironment } from './environment.js';
+import {
+  MAX_REDACTION_PATTERNS,
+  MAX_REDACTION_PATTERN_TOTAL_BYTES,
+  buildSafeChildEnvironment,
+  collectEnvironmentRedactionPlan,
+  type EnvironmentRedactionPlan,
+} from './environment.js';
 import type { DevProcessSpec } from './project.js';
 
 interface ManagedStream {
   on(event: 'data', listener: (chunk: Buffer | string) => void): unknown;
   on(event: 'end', listener: () => void): unknown;
+  on(event: 'close', listener: () => void): unknown;
   on(event: 'error', listener: (error: Error) => void): unknown;
   pause(): unknown;
   resume(): unknown;
@@ -40,9 +50,27 @@ export interface DevOrchestratorOptions {
   readonly environment?: NodeJS.ProcessEnv;
   readonly spawnProcess?: DevProcessSpawner;
   readonly signalSource?: DevSignalSource;
+  /** Optional timeout in milliseconds; accepted values are 1 to 2^31 - 1. */
   readonly timeoutMs?: number;
+  /** Termination grace in milliseconds; accepted values are 1 to 2^31 - 1. */
   readonly terminationGraceMs?: number;
   readonly timeoutMessage?: string;
+}
+
+export const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+function validateTimerDelay(name: string, value: number | undefined): void {
+  if (
+    value !== undefined &&
+    (!Number.isFinite(value) ||
+      !Number.isInteger(value) ||
+      value < 1 ||
+      value > MAX_TIMER_DELAY_MS)
+  ) {
+    throw new ValidationCliError(
+      `${name} must be an integer between 1 and ${MAX_TIMER_DELAY_MS} milliseconds.`,
+    );
+  }
 }
 
 export function defaultSpawnProcess(
@@ -79,7 +107,22 @@ function signalChildTree(
         stdio: 'ignore',
         windowsHide: true,
       });
-      killer.once('error', () => child.kill(signal));
+      let fellBack = false;
+      const fallback = (): void => {
+        if (fellBack) {
+          return;
+        }
+
+        fellBack = true;
+        child.kill(signal);
+      };
+
+      killer.once('error', fallback);
+      killer.once('close', (code) => {
+        if (code !== 0) {
+          fallback();
+        }
+      });
     } catch {
       child.kill(signal);
     }
@@ -94,6 +137,205 @@ function signalChildTree(
 }
 
 const MAX_BUFFERED_LINE_LENGTH = 64 * 1024;
+
+interface EnvironmentValueMatcher {
+  readonly redact: (line: string) => string;
+}
+
+interface MatcherNode {
+  readonly children: Map<string, number>;
+  fail: number;
+  outputLength: number;
+}
+
+// Aho-Corasick matcher over unique parent-environment values. Scanning one
+// line is linear in the line length regardless of the number of patterns, so a
+// large environment cannot make each child-output line do one full pass per
+// value.
+function buildEnvironmentValueMatcher(
+  values: readonly string[],
+): EnvironmentValueMatcher {
+  const patterns = [...new Set(values.filter((value) => value.length > 0))];
+
+  if (patterns.length === 0) {
+    return { redact: (line) => line };
+  }
+
+  const nodes: MatcherNode[] = [
+    { children: new Map<string, number>(), fail: 0, outputLength: 0 },
+  ];
+
+  for (const pattern of patterns) {
+    let nodeIndex = 0;
+
+    for (let index = 0; index < pattern.length; index += 1) {
+      const char = pattern[index]!;
+      let next = nodes[nodeIndex]!.children.get(char);
+
+      if (next === undefined) {
+        next = nodes.length;
+        nodes.push({
+          children: new Map<string, number>(),
+          fail: 0,
+          outputLength: 0,
+        });
+        nodes[nodeIndex]!.children.set(char, next);
+      }
+
+      nodeIndex = next;
+    }
+
+    nodes[nodeIndex]!.outputLength = Math.max(
+      nodes[nodeIndex]!.outputLength,
+      pattern.length,
+    );
+  }
+
+  const queue: number[] = [];
+  for (const child of nodes[0]!.children.values()) {
+    queue.push(child);
+  }
+
+  for (let head = 0; head < queue.length; head += 1) {
+    const current = queue[head]!;
+
+    for (const [char, child] of nodes[current]!.children) {
+      let fail = nodes[current]!.fail;
+
+      while (fail !== 0 && !nodes[fail]!.children.has(char)) {
+        fail = nodes[fail]!.fail;
+      }
+
+      const failNext = nodes[fail]!.children.get(char);
+      nodes[child]!.fail =
+        failNext !== undefined && failNext !== child ? failNext : 0;
+      nodes[child]!.outputLength = Math.max(
+        nodes[child]!.outputLength,
+        nodes[nodes[child]!.fail]!.outputLength,
+      );
+      queue.push(child);
+    }
+  }
+
+  const redact = (line: string): string => {
+    if (line.length === 0) {
+      return line;
+    }
+
+    const intervals: Array<[number, number]> = [];
+    let state = 0;
+
+    for (let index = 0; index < line.length; index += 1) {
+      const char = line[index]!;
+
+      while (state !== 0 && !nodes[state]!.children.has(char)) {
+        state = nodes[state]!.fail;
+      }
+
+      state = nodes[state]!.children.get(char) ?? 0;
+      const length = nodes[state]!.outputLength;
+
+      if (length > 0 && index - length + 1 >= 0) {
+        intervals.push([index - length + 1, index + 1]);
+      }
+    }
+
+    if (intervals.length === 0) {
+      return line;
+    }
+
+    intervals.sort((left, right) =>
+      left[0] === right[0] ? left[1] - right[1] : left[0] - right[0],
+    );
+
+    const merged: Array<[number, number]> = [];
+    for (const interval of intervals) {
+      const last = merged[merged.length - 1];
+      if (last === undefined || interval[0] > last[1]) {
+        merged.push([interval[0], interval[1]]);
+      } else if (interval[1] > last[1]) {
+        last[1] = interval[1];
+      }
+    }
+
+    let result = '';
+    let cursor = 0;
+    for (const [start, end] of merged) {
+      if (start > cursor) {
+        result += line.slice(cursor, start);
+      }
+      result += REDACTED_PLACEHOLDER;
+      cursor = end;
+    }
+
+    if (cursor < line.length) {
+      result += line.slice(cursor);
+    }
+
+    return result;
+  };
+
+  return { redact };
+}
+
+function isRedactionPlan(
+  input: readonly string[] | NodeJS.ProcessEnv | EnvironmentRedactionPlan,
+): input is EnvironmentRedactionPlan {
+  return (
+    !Array.isArray(input) &&
+    'values' in input &&
+    'failClosed' in input &&
+    'totalBytes' in input
+  );
+}
+
+/**
+ * Creates a bounded redactor for parent-environment values. Input may be a
+ * pre-built redaction plan (preferred), the raw environment, or a pre-collected
+ * pattern array. When the explicit pattern budget is exceeded, a documented
+ * fail-closed policy redacts the whole line.
+ */
+export function createEnvironmentValueRedactor(
+  input: readonly string[] | NodeJS.ProcessEnv | EnvironmentRedactionPlan = [],
+): (line: string) => string {
+  let values: readonly string[];
+  let failClosed: boolean;
+
+  if (isRedactionPlan(input)) {
+    values = input.values;
+    failClosed = input.failClosed;
+  } else if (Array.isArray(input)) {
+    const list = input as readonly string[];
+    const unique = [...new Set(list.filter((value) => value.length > 0))];
+    let totalBytes = 0;
+    let withinBudget = true;
+
+    for (const value of unique) {
+      totalBytes += Buffer.byteLength(value, 'utf8');
+      if (
+        unique.length > MAX_REDACTION_PATTERNS ||
+        totalBytes > MAX_REDACTION_PATTERN_TOTAL_BYTES
+      ) {
+        withinBudget = false;
+        break;
+      }
+    }
+
+    values = withinBudget ? unique : [];
+    failClosed = !withinBudget;
+  } else {
+    const plan = collectEnvironmentRedactionPlan(input as NodeJS.ProcessEnv);
+    values = plan.values;
+    failClosed = plan.failClosed;
+  }
+
+  if (failClosed) {
+    return (line) => (line.length === 0 ? line : REDACTED_PLACEHOLDER);
+  }
+
+  const matcher = buildEnvironmentValueMatcher(values);
+  return (line) => matcher.redact(line);
+}
 
 // Upper bound on complete lines queued for a single child stream while its
 // destination is backpressured. A noisy child can otherwise outpace a slow or
@@ -182,6 +424,7 @@ function createPrefixedLineWriter(
   label: string,
   isError: boolean,
   childStream: ManagedStream,
+  redactEnvironmentValues: (line: string) => string,
 ): PrefixedLineWriter {
   let pending = '';
   let ended = false;
@@ -216,7 +459,9 @@ function createPrefixedLineWriter(
       return;
     }
 
-    forwarder.push(`[${label}] ${redactSecretLikeText(line)}`);
+    forwarder.push(
+      `[${label}] ${redactSecretLikeText(redactEnvironmentValues(line))}`,
+    );
   };
 
   // Splits decoded text into complete lines, keeping the trailing partial
@@ -273,19 +518,27 @@ export async function superviseDevProcesses(
   specs: readonly DevProcessSpec[],
   options: DevOrchestratorOptions = {},
 ): Promise<void> {
+  validateTimerDelay('timeoutMs', options.timeoutMs);
+  validateTimerDelay('terminationGraceMs', options.terminationGraceMs ?? 5_000);
+
   if (specs.length === 0) {
     throw new ValidationCliError('No development processes are configured.');
   }
 
   const output = options.output ?? new TerminalOutput();
-  const environment = buildSafeChildEnvironment(
-    options.environment ?? process.env,
+  const sourceEnvironment = options.environment ?? process.env;
+  const environment = buildSafeChildEnvironment(sourceEnvironment);
+  const redactEnvironmentValues = createEnvironmentValueRedactor(
+    collectEnvironmentRedactionPlan(sourceEnvironment),
   );
   const spawnProcess = options.spawnProcess ?? defaultSpawnProcess;
   const signalSource = options.signalSource ?? process;
   const children: ManagedChildProcess[] = [];
+  const exitedChildren = new Set<ManagedChildProcess>();
+  const terminationGraceMs = options.terminationGraceMs ?? 5_000;
   let shuttingDown = false;
   let timedOut = false;
+  let settleShutdown: () => void = () => {};
   let timeoutTimer: NodeJS.Timeout | undefined;
   let escalationTimer: NodeJS.Timeout | undefined;
   let timeoutSettlementTimer: NodeJS.Timeout | undefined;
@@ -296,8 +549,12 @@ export async function superviseDevProcesses(
     clearTimeout(timeoutSettlementTimer);
   };
 
-  const signalChildren = (signal: NodeJS.Signals): void => {
+  const signalChildren = (signal: NodeJS.Signals, activeOnly = false): void => {
     for (const child of children) {
+      if (activeOnly && exitedChildren.has(child)) {
+        continue;
+      }
+
       signalChildTree(child, signal);
     }
   };
@@ -309,6 +566,19 @@ export async function superviseDevProcesses(
 
     shuttingDown = true;
     signalChildren(signal);
+
+    if (children.length === 0) {
+      return;
+    }
+
+    clearTimeout(escalationTimer);
+    escalationTimer = setTimeout(() => {
+      signalChildren('SIGKILL', true);
+      clearTimeout(timeoutSettlementTimer);
+      timeoutSettlementTimer = setTimeout(() => {
+        settleShutdown();
+      }, terminationGraceMs);
+    }, terminationGraceMs);
   };
 
   const handleSigint = (): void => stopChildren('SIGINT');
@@ -327,13 +597,25 @@ export async function superviseDevProcesses(
       );
 
       const finishTimeout = (): void => {
+        clearTimers();
+
         if (settled) {
           return;
         }
 
         settled = true;
-        clearTimers();
         reject(timeoutError);
+      };
+
+      settleShutdown = () => {
+        clearTimers();
+
+        if (settled) {
+          return;
+        }
+
+        settled = true;
+        resolve();
       };
 
       interface ChildState {
@@ -354,7 +636,6 @@ export async function superviseDevProcesses(
         }
 
         settled = true;
-        clearTimers();
         // Signal siblings for cleanup but leave still-open streams alone: a
         // later flush there could emit half of a sensitive assignment. Any
         // pending line stays bounded in the writer until its stream ends.
@@ -427,12 +708,14 @@ export async function superviseDevProcesses(
             spec.label,
             false,
             child.stdout,
+            redactEnvironmentValues,
           ),
           stderrWriter: createPrefixedLineWriter(
             output,
             spec.label,
             true,
             child.stderr,
+            redactEnvironmentValues,
           ),
           stdoutDone: false,
           stderrDone: false,
@@ -442,12 +725,31 @@ export async function superviseDevProcesses(
           completed: false,
         };
 
-        child.stdout.on('data', (chunk) => state.stdoutWriter.write(chunk));
-        child.stdout.on('end', () => {
+        const finishStdout = (): void => {
+          if (state.stdoutDone) {
+            return;
+          }
+
           state.stdoutDone = true;
           state.stdoutWriter.end();
           maybeComplete(state);
-        });
+        };
+        const finishStderr = (): void => {
+          if (state.stderrDone) {
+            return;
+          }
+
+          state.stderrDone = true;
+          state.stderrWriter.end();
+          maybeComplete(state);
+        };
+
+        child.stdout.on('data', (chunk) => state.stdoutWriter.write(chunk));
+        child.stdout.on('end', finishStdout);
+        // A stream can close without emitting 'end' (for example when the
+        // underlying pipe closes early). Treat close as terminal so the
+        // supervisor cannot wait forever.
+        child.stdout.on('close', finishStdout);
         child.stdout.on('error', (error) => {
           // A failed stream can never emit 'end'; mark it done, flush only
           // its own final output (redacted, bounded), and fail the supervisor.
@@ -463,11 +765,8 @@ export async function superviseDevProcesses(
           );
         });
         child.stderr.on('data', (chunk) => state.stderrWriter.write(chunk));
-        child.stderr.on('end', () => {
-          state.stderrDone = true;
-          state.stderrWriter.end();
-          maybeComplete(state);
-        });
+        child.stderr.on('end', finishStderr);
+        child.stderr.on('close', finishStderr);
         child.stderr.on('error', (error) => {
           if (!state.stderrDone) {
             state.stderrDone = true;
@@ -483,6 +782,7 @@ export async function superviseDevProcesses(
           fail(`Development process '${spec.label}' failed to start.`, error);
         });
         child.once('exit', (code, signal) => {
+          exitedChildren.add(child);
           state.exited = true;
           state.exitCode = code;
           state.exitSignal = signal;
@@ -497,13 +797,8 @@ export async function superviseDevProcesses(
           }
 
           timedOut = true;
-          shuttingDown = true;
-          signalChildren('SIGTERM');
-          const graceMs = options.terminationGraceMs ?? 5_000;
-          escalationTimer = setTimeout(() => {
-            signalChildren('SIGKILL');
-            timeoutSettlementTimer = setTimeout(finishTimeout, graceMs);
-          }, graceMs);
+          settleShutdown = finishTimeout;
+          stopChildren('SIGTERM');
         }, options.timeoutMs);
       }
     });

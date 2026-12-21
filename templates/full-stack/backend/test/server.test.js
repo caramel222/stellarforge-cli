@@ -1,30 +1,106 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { once } from 'node:events';
+import {
+  closeSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { startBackend } from '../src/start.js';
 import {
   BASELINE_SECURITY_HEADERS,
+  BackendConfigurationError,
   createBackendServer,
   createHealthPayload,
+  createHealthUnavailablePayload,
+  HEALTH_CONTRACT_VERSION,
   getBackendConfig,
+  getPublicBindWarning,
   MAX_REQUEST_BODY_BYTES,
+  validateBackendConfig,
 } from '../src/server.js';
+
+async function withTemporaryDirectory(callback) {
+  const root = mkdtempSync(join(tmpdir(), 'stellarforge-static-test-'));
+  try {
+    return await callback(root);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function serveStaticPath(staticDir, pathname, method = 'GET', staticFs) {
+  const options = { staticDir };
+  if (staticFs) {
+    options.staticFs = staticFs;
+  }
+  const server = createBackendServer({ STELLAR_NETWORK: 'TESTNET' }, options);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    return await globalThis.fetch(
+      `http://127.0.0.1:${address.port}${pathname}`,
+      { method },
+    );
+  } finally {
+    await new Promise((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    });
+  }
+}
+
+function createSymlinkOrSkip(context, target, link, type) {
+  try {
+    symlinkSync(target, link, type);
+    return true;
+  } catch (error) {
+    if (
+      globalThis.process.platform === 'win32' &&
+      ['EACCES', 'EPERM', 'UNKNOWN'].includes(error?.code)
+    ) {
+      context.skip('Windows symlink privileges are unavailable.');
+      return false;
+    }
+    throw error;
+  }
+}
 
 test('uses safe Testnet defaults without secrets', () => {
   const config = getBackendConfig({});
 
+  assert.equal(config.host, '127.0.0.1');
   assert.equal(config.network, 'TESTNET');
   assert.equal(config.horizonUrl, 'https://horizon-testnet.stellar.org');
   assert.equal(config.rpcUrl, 'https://soroban-testnet.stellar.org');
+  assert.equal(config.allowCustomTestnetEndpoints, false);
   assert.equal(config.port, 3000);
 });
 
-test('returns a generated application health payload', () => {
-  assert.deepEqual(createHealthPayload({}), {
+test('returns the documented minimal versioned health payload', () => {
+  assert.equal(HEALTH_CONTRACT_VERSION, 1);
+  assert.deepEqual(createHealthPayload(), {
     status: 'ok',
-    app: '{{projectName}}',
-    network: 'TESTNET',
+    version: 1,
+  });
+  assert.deepEqual(createHealthUnavailablePayload(), {
+    status: 'unavailable',
+    version: 1,
   });
 });
 
@@ -43,9 +119,10 @@ test('health route answers GET and HEAD with status 200', async () => {
     assert.equal(getRes.headers.get('content-type'), 'application/json');
     assert.equal(getRes.headers.get('x-content-type-options'), 'nosniff');
     const getPayload = await getRes.json();
-    assert.equal(getPayload.status, 'ok');
-    assert.equal(getPayload.app, '{{projectName}}');
-    assert.equal(getPayload.network, 'TESTNET');
+    assert.deepEqual(getPayload, {
+      status: 'ok',
+      version: HEALTH_CONTRACT_VERSION,
+    });
 
     const headRes = await globalThis.fetch(`${baseUrl}/health`, {
       method: 'HEAD',
@@ -54,6 +131,77 @@ test('health route answers GET and HEAD with status 200', async () => {
     assert.equal(headRes.headers.get('content-type'), 'application/json');
     const headText = await headRes.text();
     assert.equal(headText, '');
+  } finally {
+    server.close();
+  }
+});
+
+test('health handler failures return a minimal unavailable response', async () => {
+  const server = createBackendServer(
+    {},
+    {
+      routes: {
+        '/health': {
+          methods: ['GET', 'HEAD'],
+          handler() {
+            throw new Error(
+              'private connection string and stack details must not escape',
+            );
+          },
+        },
+      },
+    },
+  );
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const response = await globalThis.fetch(
+      `http://127.0.0.1:${address.port}/health`,
+    );
+
+    assert.equal(response.status, 503);
+    const body = await response.text();
+    assert.deepEqual(JSON.parse(body), {
+      status: 'unavailable',
+      version: HEALTH_CONTRACT_VERSION,
+    });
+    assert.doesNotMatch(body, /private connection|string|stack details/i);
+  } finally {
+    server.close();
+  }
+});
+
+test('unexpected route failures return a generic response without internals', async () => {
+  const server = createBackendServer(
+    {},
+    {
+      routes: {
+        '/failure': {
+          methods: ['GET'],
+          handler() {
+            throw new Error('secret-token /srv/private/app.js:123');
+          },
+        },
+      },
+    },
+  );
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const response = await globalThis.fetch(
+      `http://127.0.0.1:${address.port}/failure`,
+    );
+
+    assert.equal(response.status, 500);
+    const body = await response.text();
+    assert.deepEqual(JSON.parse(body), { error: 'internal_error' });
+    assert.doesNotMatch(body, /secret-token|private|app\.js|123/);
   } finally {
     server.close();
   }
@@ -109,6 +257,227 @@ test('unknown routes return safe 404 response without information leakage', asyn
       });
       assert.equal(postRes.status, 404);
       assert.deepEqual(await postRes.json(), { error: 'not_found' });
+    }
+  } finally {
+    server.close();
+  }
+});
+
+test('does not dispatch inherited Object.prototype names as routes', async () => {
+  const server = createBackendServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    for (const path of [
+      '/constructor',
+      '/toString',
+      '/__proto__',
+      '/hasOwnProperty',
+      '/valueOf',
+      '/ordinary-unknown',
+    ]) {
+      const getRes = await globalThis.fetch(`${baseUrl}${path}`);
+      assert.equal(getRes.status, 404, `GET ${path} must return 404`);
+      assert.equal(getRes.headers.get('content-type'), 'application/json');
+      for (const [header, value] of Object.entries(BASELINE_SECURITY_HEADERS)) {
+        assert.equal(getRes.headers.get(header), value);
+      }
+      assert.deepEqual(await getRes.json(), { error: 'not_found' });
+
+      const postRes = await globalThis.fetch(`${baseUrl}${path}`, {
+        method: 'POST',
+      });
+      assert.equal(postRes.status, 404, `POST ${path} must return 404`);
+      assert.deepEqual(await postRes.json(), { error: 'not_found' });
+    }
+  } finally {
+    server.close();
+  }
+});
+
+test('still dispatches a prototype-named path when explicitly registered', async () => {
+  const server = createBackendServer(
+    {},
+    {
+      routes: {
+        '/constructor': {
+          methods: ['GET'],
+          handler: (_request, response) => {
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(JSON.stringify({ status: 'ok', route: 'constructor' }));
+          },
+        },
+      },
+    },
+  );
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    const res = await globalThis.fetch(`${baseUrl}/constructor`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { status: 'ok', route: 'constructor' });
+  } finally {
+    server.close();
+  }
+});
+
+test('malformed request targets return 400 instead of an unhandled rejection', async () => {
+  const server = createBackendServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+
+    const result = await new Promise((resolve) => {
+      const request = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: address.port,
+          path: '/health',
+          method: 'GET',
+          headers: { host: 'invalid host header' },
+        },
+        (response) => {
+          let raw = '';
+          response.on('data', (chunk) => (raw += chunk));
+          response.on('end', () =>
+            resolve({ statusCode: response.statusCode, body: raw }),
+          );
+        },
+      );
+      request.on('error', (error) => resolve({ error }));
+      request.end();
+    });
+
+    assert.equal(result.statusCode, 400);
+    assert.deepEqual(JSON.parse(result.body), { error: 'bad_request' });
+
+    // The server stays healthy for well-formed requests afterwards.
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const health = await globalThis.fetch(`${baseUrl}/health`);
+    assert.equal(health.status, 200);
+  } finally {
+    server.close();
+  }
+});
+
+test('request target and Host authority matrix rejects malformed combinations', async () => {
+  const server = createBackendServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+
+    for (const host of [
+      'invalid host header',
+      'example..com',
+      '127.0.0.999',
+      '[::1',
+      'example.com:0',
+      'example.com:65536',
+    ]) {
+      const result = await new Promise((resolve) => {
+        const request = http.request(
+          {
+            hostname: '127.0.0.1',
+            port: address.port,
+            path: '/health',
+            method: 'GET',
+            headers: { host },
+          },
+          (response) => {
+            let raw = '';
+            response.on('data', (chunk) => (raw += chunk));
+            response.on('end', () =>
+              resolve({ statusCode: response.statusCode, body: raw }),
+            );
+          },
+        );
+        request.on('error', (error) => resolve({ error }));
+        request.end();
+      });
+
+      assert.equal(result.statusCode, 400, `Host ${host} should be rejected`);
+    }
+
+    for (const requestTarget of ['//evil.example/health', '/health\\x', '/%zz']) {
+      const result = await new Promise((resolve, reject) => {
+        const socket = net.createConnection(address.port, '127.0.0.1');
+        let raw = '';
+        socket.setEncoding('utf8');
+        socket.on('connect', () => {
+          socket.write(
+            `${requestTarget} HTTP/1.1\r\nHost: 127.0.0.1:${address.port}\r\nConnection: close\r\n\r\n`,
+          );
+        });
+        socket.on('data', (chunk) => (raw += chunk));
+        socket.on('end', () => resolve(raw));
+        socket.on('error', reject);
+      });
+
+      assert.match(result, /^HTTP\/1\.1 400/u, `${requestTarget} should be rejected`);
+      assert.doesNotMatch(result, /(?:at |node_modules|stack)/iu);
+    }
+  } finally {
+    server.close();
+  }
+});
+
+test('request routing accepts IPv4, IPv6, and hostname Host authorities', async () => {
+  const server = createBackendServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+
+    for (const host of [
+      `127.0.0.1:${address.port}`,
+      `[::1]:${address.port}`,
+      `localhost:${address.port}`,
+      `stellarforge.example:${address.port}`,
+    ]) {
+      const result = await new Promise((resolve) => {
+        const request = http.request(
+          {
+            hostname: '127.0.0.1',
+            port: address.port,
+            path: '/health',
+            method: 'GET',
+            headers: { host },
+          },
+          (response) => {
+            let raw = '';
+            response.on('data', (chunk) => (raw += chunk));
+            response.on('end', () =>
+              resolve({ statusCode: response.statusCode, body: raw }),
+            );
+          },
+        );
+        request.on('error', (error) => resolve({ error }));
+        request.end();
+      });
+
+      assert.equal(result.statusCode, 200, `Host ${host} should route`);
+      assert.deepEqual(JSON.parse(result.body), {
+        status: 'ok',
+        version: HEALTH_CONTRACT_VERSION,
+      });
     }
   } finally {
     server.close();
@@ -201,6 +570,68 @@ test('rejects malformed JSON with 400 Bad Request', async () => {
     assert.equal(res.status, 400);
     const payload = await res.json();
     assert.deepEqual(payload, { error: 'malformed_json' });
+  } finally {
+    server.close();
+  }
+});
+
+test('rejects malformed UTF-8 JSON byte sequences with 400 Bad Request', async () => {
+  const server = createBackendServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const fixtures = [
+      Buffer.from([0xc0]),
+      Buffer.from([0xe2, 0x28, 0xa1]),
+      Buffer.from([0xe2, 0x82]),
+    ];
+
+    for (const invalidBytes of fixtures) {
+      const result = await new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port: address.port,
+            path: '/api/echo',
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'content-length': String(
+                Buffer.byteLength('{"value":"') +
+                  invalidBytes.length +
+                  Buffer.byteLength('" }'),
+              ),
+            },
+          },
+          (res) => {
+            let raw = '';
+            res.on('data', (chunk) => (raw += chunk));
+            res.on('end', () => {
+              resolve({
+                status: res.statusCode,
+                body: raw ? JSON.parse(raw) : null,
+              });
+            });
+          },
+        );
+        req.on('error', reject);
+        req.write(
+          Buffer.concat([
+            Buffer.from('{"value":"'),
+            invalidBytes,
+            Buffer.from('" }'),
+          ]),
+        );
+        req.end();
+      });
+
+      assert.equal(result.status, 400);
+      assert.deepEqual(result.body, { error: 'malformed_json' });
+      assert.doesNotMatch(JSON.stringify(result.body), /raw|bytes|decoder/i);
+    }
   } finally {
     server.close();
   }
@@ -350,8 +781,7 @@ test('HTTP server exposes health and serves static frontend assets with baseline
     const healthPayload = await health.json();
     assert.deepEqual(healthPayload, {
       status: 'ok',
-      app: '{{projectName}}',
-      network: 'TESTNET',
+      version: HEALTH_CONTRACT_VERSION,
     });
 
     // Test static asset route: /app.js
@@ -381,6 +811,152 @@ test('HTTP server exposes health and serves static frontend assets with baseline
   } finally {
     server.close();
   }
+});
+
+test('serves regular files from a configured static root and preserves HEAD behavior', async () => {
+  await withTemporaryDirectory(async (root) => {
+    const staticDir = join(root, 'static');
+    mkdirSync(staticDir);
+    writeFileSync(join(staticDir, 'app.js'), 'inside static root');
+
+    const getResponse = await serveStaticPath(staticDir, '/app.js');
+    assert.equal(getResponse.status, 200);
+    assert.equal(await getResponse.text(), 'inside static root');
+
+    const headResponse = await serveStaticPath(
+      staticDir,
+      '/app.js',
+      'HEAD',
+    );
+    assert.equal(headResponse.status, 200);
+    assert.equal(await headResponse.text(), '');
+  });
+});
+
+test('rejects file symlinks and dangling symlinks in the static root', async (t) => {
+  await withTemporaryDirectory(async (root) => {
+    const staticDir = join(root, 'static');
+    const outsidePath = join(root, 'outside.js');
+    mkdirSync(staticDir);
+    writeFileSync(outsidePath, 'outside canary');
+
+    if (
+      !createSymlinkOrSkip(
+        t,
+        outsidePath,
+        join(staticDir, 'escape.js'),
+        'file',
+      )
+    ) {
+      return;
+    }
+
+    const escapeResponse = await serveStaticPath(staticDir, '/escape.js');
+    assert.equal(escapeResponse.status, 404);
+    assert.doesNotMatch(await escapeResponse.text(), /outside canary/);
+
+    const danglingPath = join(staticDir, 'dangling.js');
+    if (
+      !createSymlinkOrSkip(
+        t,
+        join(root, 'missing.js'),
+        danglingPath,
+        'file',
+      )
+    ) {
+      return;
+    }
+    const danglingResponse = await serveStaticPath(staticDir, '/dangling.js');
+    assert.equal(danglingResponse.status, 404);
+  });
+});
+
+test('rejects directory symlinks and a symlinked static root', async (t) => {
+  await withTemporaryDirectory(async (root) => {
+    const staticDir = join(root, 'static');
+    const outsideDir = join(root, 'outside');
+    mkdirSync(staticDir);
+    mkdirSync(outsideDir);
+    writeFileSync(join(staticDir, 'app.js'), 'inside static root');
+    writeFileSync(join(outsideDir, 'secret.js'), 'outside canary');
+
+    const directoryLinkType =
+      globalThis.process.platform === 'win32' ? 'junction' : 'dir';
+    if (
+      !createSymlinkOrSkip(
+        t,
+        outsideDir,
+        join(staticDir, 'assets'),
+        directoryLinkType,
+      )
+    ) {
+      return;
+    }
+    const directoryResponse = await serveStaticPath(
+      staticDir,
+      '/assets/secret.js',
+    );
+    assert.equal(directoryResponse.status, 404);
+    assert.doesNotMatch(await directoryResponse.text(), /outside canary/);
+
+    const linkedRoot = join(root, 'linked-static');
+    if (
+      !createSymlinkOrSkip(t, staticDir, linkedRoot, directoryLinkType)
+    ) {
+      return;
+    }
+    const rootResponse = await serveStaticPath(linkedRoot, '/app.js');
+    assert.equal(rootResponse.status, 404);
+  });
+});
+
+test('rejects an asset redirected through a symlinked directory between inspection and open', async (t) => {
+  await withTemporaryDirectory(async (root) => {
+    const staticDir = join(root, 'static');
+    const assetsDir = join(staticDir, 'assets');
+    const outsideDir = join(root, 'outside');
+    const probeLink = join(root, 'probe-dir');
+    const outsidePath = join(outsideDir, 'app.js');
+    mkdirSync(staticDir);
+    mkdirSync(assetsDir);
+    mkdirSync(outsideDir);
+    writeFileSync(join(assetsDir, 'app.js'), 'inside static root');
+    writeFileSync(outsidePath, 'outside canary');
+    const directoryLinkType =
+      globalThis.process.platform === 'win32' ? 'junction' : 'dir';
+    if (
+      !createSymlinkOrSkip(t, outsideDir, probeLink, directoryLinkType)
+    ) {
+      return;
+    }
+    rmSync(probeLink, { recursive: true, force: true });
+
+    let replaced = false;
+    const staticFs = {
+      close: closeSync,
+      fstat: fstatSync,
+      lstat: lstatSync,
+      open(path, flags) {
+        if (!replaced) {
+          replaced = true;
+          rmSync(assetsDir, { recursive: true, force: true });
+          symlinkSync(outsideDir, assetsDir, directoryLinkType);
+        }
+        return openSync(path, flags);
+      },
+      read: readFileSync,
+      realpath: realpathSync,
+    };
+    const response = await serveStaticPath(
+      staticDir,
+      '/assets/app.js',
+      'GET',
+      staticFs,
+    );
+    assert.equal(replaced, true);
+    assert.equal(response.status, 404);
+    assert.doesNotMatch(await response.text(), /outside canary/);
+  });
 });
 
 test('HTTP server applies baseline security headers on error and traversal responses', async () => {
@@ -426,3 +1002,242 @@ test('HTTP server applies baseline security headers on error and traversal respo
     server.close();
   }
 });
+
+test('validates the documented Testnet defaults', () => {
+  const config = getBackendConfig({});
+
+  assert.deepEqual(validateBackendConfig(config), config);
+});
+
+test('rejects missing or malformed port values before startup', () => {
+  for (const value of ['', ' ', 'abc', '3000abc', '0', '-1', '65536', '3.5']) {
+    const config = getBackendConfig({ BACKEND_PORT: value });
+    assert.throws(
+      () => validateBackendConfig(config),
+      (error) =>
+        error instanceof BackendConfigurationError &&
+        /BACKEND_PORT/.test(error.message),
+    );
+  }
+
+  assert.equal(getBackendConfig({ BACKEND_PORT: '3100' }).port, 3100);
+});
+
+test('rejects malformed Stellar endpoints without echoing secret-like values', () => {
+  const secretEndpoint = 'https://user:token@example.test/health';
+  const config = getBackendConfig({
+    STELLAR_HORIZON_URL: secretEndpoint,
+    STELLAR_RPC_URL: 'not-a-url',
+  });
+
+
+const assertBackendConfigurationError = (callback, patterns = [], excludedPatterns = []) => {
+  assert.throws(callback, (error) => {
+    assert.ok(error instanceof BackendConfigurationError);
+
+    for (const pattern of patterns) {
+      assert.match(error.message, pattern);
+    }
+
+    for (const pattern of excludedPatterns) {
+      assert.doesNotMatch(error.message, pattern);
+    }
+
+    return true;
+  });
+};
+
+test('rejects invalid configuration without exposing sensitive values', () => {
+  assertBackendConfigurationError(
+    () => validateBackendConfig(config),
+    [/STELLAR_HORIZON_URL/, /STELLAR_RPC_URL/],
+    [/token|user|example\.test|not-a-url/],
+  );
+});
+
+test('rejects conflicting network mode and endpoint values', () => {
+  assertBackendConfigurationError(
+    () =>
+      validateBackendConfig(
+        getBackendConfig({ STELLAR_NETWORK: 'MAINNET' }),
+      ),
+    [/STELLAR_NETWORK must be TESTNET/],
+  );
+
+  assertBackendConfigurationError(
+    () =>
+      validateBackendConfig(
+        getBackendConfig({
+          STELLAR_HORIZON_URL: 'https://horizon-mainnet.stellar.org',
+        }),
+      ),
+    [/non-Testnet Stellar endpoint/],
+  );
+});
+
+test('rejects canonical Mainnet endpoints even when custom Testnet endpoints are enabled', () => {
+  const endpoints = [
+    [
+      'STELLAR_HORIZON_URL',
+      'https://horizon.stellar.org/accounts/private-path',
+    ],
+    [
+      'STELLAR_RPC_URL',
+      'https://soroban.stellar.org/rpc/private-path',
+    ],
+  ];
+
+  for (const [name, endpoint] of endpoints) {
+    for (const allowCustom of [false, true]) {
+      const config = getBackendConfig({
+        [name]: endpoint,
+        ...(allowCustom
+          ? { STELLAR_ALLOW_CUSTOM_TESTNET_ENDPOINTS: 'true' }
+          : {}),
+      });
+
+      assertBackendConfigurationError(
+        () => validateBackendConfig(config),
+        [new RegExp(name)],
+        [/private-path|stellar\.org/],
+      );
+    }
+  }
+});
+
+test('rejects endpoint lookalikes without custom endpoint opt-in', () => {
+  const config = getBackendConfig({
+    STELLAR_HORIZON_URL:
+      'https://horizon-testnet.stellar.org.attacker.test',
+    STELLAR_RPC_URL:
+      'https://soroban.stellar.org.attacker.test/rpc',
+  });
+
+  assertBackendConfigurationError(
+    () => validateBackendConfig(config),
+    [/STELLAR_HORIZON_URL/, /STELLAR_RPC_URL/],
+  );
+});
+
+test('rejects known Mainnet-labeled endpoints even when custom endpoints are enabled', () => {
+  const config = getBackendConfig({
+    STELLAR_ALLOW_CUSTOM_TESTNET_ENDPOINTS: 'true',
+    STELLAR_HORIZON_URL: 'https://horizon-mainnet.stellar.org',
+    STELLAR_RPC_URL: 'https://soroban-mainnet.stellar.org/rpc',
+  });
+
+  assertBackendConfigurationError(
+    () => validateBackendConfig(config),
+    [/STELLAR_HORIZON_URL/, /STELLAR_RPC_URL/],
+  );
+});
+
+test('allows approved custom Testnet endpoints and explicit local development endpoints', () => {
+  const customConfig = getBackendConfig({
+    STELLAR_ALLOW_CUSTOM_TESTNET_ENDPOINTS: 'true',
+    STELLAR_HORIZON_URL: 'https://horizon.testnet.internal/api',
+    STELLAR_RPC_URL: 'https://rpc.testnet.internal/soroban',
+  });
+
+  assert.equal(validateBackendConfig(customConfig), customConfig);
+
+  const localConfig = getBackendConfig({
+    STELLAR_HORIZON_URL: 'http://127.0.0.1:8000',
+    STELLAR_RPC_URL: 'http://[::1]:8001',
+  });
+
+  assert.equal(validateBackendConfig(localConfig), localConfig);
+});
+
+test('startup validation runs before any listener is opened', () => {
+  const listened = [];
+
+  const listen = (server, port, host) => {
+    listened.push({ server, port, host });
+    return 'listener';
+  };
+
+  assert.throws(
+    () => startBackend({ BACKEND_PORT: 'not-a-port' }, listen),
+    BackendConfigurationError,
+  );
+
+  assert.deepEqual(listened, []);
+
+  const started = startBackend({ BACKEND_PORT: '3100' }, listen);
+
+  assert.equal(started.config.port, 3100);
+  assert.equal(started.listener, 'listener');
+
+  assert.deepEqual(
+    listened.map(({ port }) => port),
+    [3100],
+  );
+
+  assert.deepEqual(
+    listened.map(({ host }) => host),
+    ['127.0.0.1'],
+  );
+});
+
+test('validates BACKEND_HOST and defaults to loopback', () => {
+  assert.equal(getBackendConfig({}).host, '127.0.0.1');
+  assert.equal(
+    getBackendConfig({ BACKEND_HOST: '0.0.0.0' }).host,
+    '0.0.0.0',
+  );
+
+  assertBackendConfigurationError(
+    () =>
+      validateBackendConfig(
+        getBackendConfig({ BACKEND_HOST: '   ' }),
+      ),
+    [/BACKEND_HOST must not be empty/],
+  );
+});
+
+test('warns without echoing configured host when binding beyond loopback', () => {
+  const loopbackHosts = ['127.0.0.1', 'localhost', '::1', '[::1]'];
+
+  for (const host of loopbackHosts) {
+    assert.equal(getPublicBindWarning({ host }), null);
+  }
+
+  const sentinelHost = 'public-bind-secret.example';
+  const warning = getPublicBindWarning({ host: sentinelHost });
+
+  assert.equal(typeof warning, 'string');
+
+  assert.match(warning, /unauthenticated starter endpoints/);
+  assert.match(warning, /CORS is not authentication or authorization/);
+  assert.match(warning, /authentication/);
+  assert.match(warning, /rate limiting/);
+  assert.match(warning, /TLS termination/);
+  assert.match(warning, /logging review/);
+  assert.doesNotMatch(warning, new RegExp(sentinelHost));
+
+  const warnings = [];
+
+  const listen = (server, port, host) => ({ port, host });
+
+  const started = startBackend(
+    {
+      BACKEND_HOST: sentinelHost,
+      BACKEND_PORT: '3100',
+    },
+    listen,
+    {
+      warn: (message) => warnings.push(message),
+    },
+  );
+
+  assert.deepEqual(started.listener, {
+    port: 3100,
+    host: sentinelHost,
+  });
+
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0], warning);
+  assert.doesNotMatch(warnings[0], new RegExp(sentinelHost));
+});
+

@@ -28,6 +28,13 @@ describe('Node.js diagnostic', () => {
     expect(result.message).toContain('22.13.0');
   });
 
+  it('passes the other supported LTS major', () => {
+    const result = createNodeDiagnostic('24.0.0').run();
+
+    expect(result.status).toBe('pass');
+    expect(result.message).toContain('24.0.0');
+  });
+
   it('fails versions below the supported minimum', () => {
     const result = createNodeDiagnostic('22.12.9').run();
 
@@ -35,11 +42,14 @@ describe('Node.js diagnostic', () => {
     expect(result.remediation).toContain('>=22.13.0');
   });
 
-  it('fails Node.js 25 and newer', () => {
-    const result = createNodeDiagnostic('25.0.0').run();
+  it('fails unsupported non-LTS and newer majors', () => {
+    for (const version of ['23.0.0', '25.0.0']) {
+      const result = createNodeDiagnostic(version).run();
 
-    expect(result.status).toBe('fail');
-    expect(result.remediation).toContain('<25');
+      expect(result.status).toBe('fail');
+      expect(result.remediation).toContain('>=22.13.0 <23');
+      expect(result.remediation).toContain('>=24.0.0 <25');
+    }
   });
 
   it('fails malformed versions without throwing', () => {
@@ -67,8 +77,20 @@ describe('Node.js diagnostic', () => {
         'Could not determine a valid Node.js version.',
       );
       expect(result.remediation).toBe(
-        'Install a supported Node.js release (>=22.13.0 and <25).',
+        'Install a supported Node.js LTS release (>=22.13.0 <23 or >=24.0.0 <25).',
       );
+    }
+  });
+
+  it('rejects unsafe integer components deterministically without rounding', () => {
+    const unsafe = [
+      '9007199254740992.0.0',
+      '22.9007199254740992.0',
+      '22.13.9007199254740992',
+    ];
+
+    for (const version of unsafe) {
+      expect(createNodeDiagnostic(version).run().status).toBe('fail');
     }
   });
 
@@ -214,6 +236,16 @@ describe('npm diagnostic', () => {
       expect(JSON.stringify(result)).not.toContain('SECRET_ENV');
       expect(JSON.stringify(result)).not.toContain('token_value');
     }
+  });
+
+  it('rejects unsafe npm integer components deterministically without rounding', () => {
+    const execute: RunCommand = () =>
+      commandResult(0, '9007199254740992.0.0\n');
+
+    expect(createNpmDiagnostic(execute).run()).toMatchObject({
+      status: 'fail',
+      message: 'npm returned an unrecognized version.',
+    });
   });
 
   it('fails npm versions below the supported minimum', () => {

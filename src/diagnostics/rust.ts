@@ -7,15 +7,22 @@ import type { DiagnosticCheck, DiagnosticResult } from './types.js';
 import { isAtLeast, parseNumericVersion } from './version.js';
 
 const MINIMUM_RUST = { major: 1, minor: 84, patch: 0 } as const;
+const MINIMUM_CARGO = { major: 1, minor: 84, patch: 0 } as const;
 
 function parseToolVersion(
   output: string,
   tool: 'rustc' | 'cargo',
 ): string | null {
-  const match = new RegExp(`^${tool} (\\d+\\.\\d+\\.\\d+)`, 'i').exec(
-    output.trim(),
-  );
-  return match?.[1] ?? null;
+  const match = new RegExp(
+    `^${tool} (\\d+)\\.(\\d+)\\.(\\d+)(?=$|\\r?\\n|-| \\()`,
+    'i',
+  ).exec(output.trim());
+
+  if (!match) {
+    return null;
+  }
+
+  return `${match[1]}.${match[2]}.${match[3]}`;
 }
 
 export function createRustDiagnostic(
@@ -24,8 +31,8 @@ export function createRustDiagnostic(
   return {
     id: 'rust',
     label: 'Rust',
-    run(): DiagnosticResult {
-      const result = execute('rustc', ['--version']);
+    run(remainingBudgetMs?: number): DiagnosticResult {
+      const result = execute('rustc', ['--version'], remainingBudgetMs);
       const outcome = classifyCommandResult(result);
 
       if (outcome === 'timed-out') {
@@ -91,8 +98,8 @@ export function createCargoDiagnostic(
   return {
     id: 'cargo',
     label: 'Cargo',
-    run(): DiagnosticResult {
-      const result = execute('cargo', ['--version']);
+    run(remainingBudgetMs?: number): DiagnosticResult {
+      const result = execute('cargo', ['--version'], remainingBudgetMs);
       const outcome = classifyCommandResult(result);
 
       if (outcome === 'timed-out') {
@@ -117,8 +124,9 @@ export function createCargoDiagnostic(
       }
 
       const version = parseToolVersion(result.stdout, 'cargo');
+      const parsed = version ? parseNumericVersion(version) : null;
 
-      if (!version || !parseNumericVersion(version)) {
+      if (!version || !parsed) {
         return {
           id: 'cargo',
           label: 'Cargo',
@@ -129,11 +137,22 @@ export function createCargoDiagnostic(
         };
       }
 
+      if (!isAtLeast(parsed, MINIMUM_CARGO)) {
+        return {
+          id: 'cargo',
+          label: 'Cargo',
+          status: 'fail',
+          message: `Unsupported Cargo version ${version}.`,
+          remediation:
+            'Upgrade to Cargo >=1.84.0 before building Stellar smart contracts.',
+        };
+      }
+
       return {
         id: 'cargo',
         label: 'Cargo',
         status: 'pass',
-        message: `Version ${version} detected.`,
+        message: `Supported version ${version} detected.`,
       };
     },
   };
